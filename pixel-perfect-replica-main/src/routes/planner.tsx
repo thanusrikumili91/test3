@@ -31,12 +31,66 @@ import {
 import { Button } from "@/components/ui/button";
 
 type PlannerItinerary = NonNullable<TripSubmissionResult["itinerary"]>;
+type PlannerDay = PlannerItinerary[number];
+type PlannerStop = PlannerDay["stops"][number];
 
 type RecoverySuggestion = {
   level: string;
   message: string;
   replacement: string;
 };
+
+type StopTemplate = {
+  title: string;
+  area: string;
+  category: string;
+  description: string;
+};
+
+const STATIC_STOP_OPTIONS: StopTemplate[] = [
+  {
+    title: "KBR National Park",
+    area: "Jubilee Hills, Hyderabad",
+    category: "Nature",
+    description:
+      "A suggested green space for a nature-focused visit. Verify entry timings and local conditions before travelling.",
+  },
+  {
+    title: "Salar Jung Museum",
+    area: "Darulshifa, Hyderabad",
+    category: "Museum",
+    description:
+      "A suggested indoor museum visit. Check opening hours and availability before travelling.",
+  },
+  {
+    title: "Birla Science Museum",
+    area: "Khairatabad, Hyderabad",
+    category: "Museum",
+    description:
+      "A suggested indoor science and museum visit. Check current timings before travelling.",
+  },
+  {
+    title: "Chowmahalla Palace",
+    area: "Khilwat, Hyderabad",
+    category: "Historical",
+    description:
+      "A suggested heritage attraction. Verify opening hours and ticket availability.",
+  },
+  {
+    title: "Golconda Fort",
+    area: "Ibrahim Bagh, Hyderabad",
+    category: "Historical",
+    description:
+      "A suggested historical attraction. Check weather and visiting conditions.",
+  },
+  {
+    title: "Inorbit Mall",
+    area: "HITEC City, Hyderabad",
+    category: "Entertainment",
+    description:
+      "A suggested indoor shopping and entertainment stop. Check current opening hours.",
+  },
+];
 
 export const Route = createFileRoute("/planner")({
   head: () => ({
@@ -73,117 +127,319 @@ function toggleChoice<T extends string>(
 function shiftTime(time: string, minutesToAdd: number): string {
   const [hours, minutes] = time.split(":").map(Number);
 
-  if (Number.isNaN(hours) || Number.isNaN(minutes)) {
+  if (
+    Number.isNaN(hours) ||
+    Number.isNaN(minutes) ||
+    hours < 0 ||
+    hours > 23 ||
+    minutes < 0 ||
+    minutes > 59
+  ) {
     return time;
   }
 
-  const totalMinutes = (hours * 60 + minutes + minutesToAdd) % (24 * 60);
-  const normalized = (totalMinutes + 24 * 60) % (24 * 60);
+  const totalMinutes =
+    (hours * 60 + minutes + minutesToAdd + 24 * 60) % (24 * 60);
 
-  return `${String(Math.floor(normalized / 60)).padStart(2, "0")}:${String(
-    normalized % 60,
+  return `${String(Math.floor(totalMinutes / 60)).padStart(2, "0")}:${String(
+    totalMinutes % 60,
   ).padStart(2, "0")}`;
+}
+
+function parseRequestedTime(request: string): string | null {
+  const match = request.match(
+    /\b(?:start|begin|shift|move)\s+(?:the\s+day\s+)?(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b/i,
+  );
+
+  if (!match) return null;
+
+  let hours = Number(match[1]);
+  const minutes = Number(match[2] ?? "0");
+  const period = match[3]?.toLowerCase();
+
+  if (hours > 23 || minutes > 59) return null;
+
+  if (period === "pm" && hours < 12) hours += 12;
+  if (period === "am" && hours === 12) hours = 0;
+
+  if (hours > 23) return null;
+
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+}
+
+function getRequestedDay(request: string): number | null {
+  const match = request.match(/\bday\s*(\d+)\b/i);
+
+  if (!match) return null;
+
+  const day = Number(match[1]);
+
+  return Number.isInteger(day) && day > 0 ? day : null;
+}
+
+function findMentionedStop(
+  stops: PlannerStop[],
+  request: string,
+): number {
+  const normalizedRequest = request.toLowerCase();
+
+  return stops.findIndex((stop) =>
+    normalizedRequest.includes(stop.title.toLowerCase()),
+  );
+}
+
+function getStopTemplate(request: string): StopTemplate | null {
+  const text = request.toLowerCase();
+
+  const explicitlyMentioned = STATIC_STOP_OPTIONS.find((option) =>
+    text.includes(option.title.toLowerCase()),
+  );
+
+  if (explicitlyMentioned) return explicitlyMentioned;
+
+  if (/nature|park|garden|green|outdoor/.test(text)) {
+    return STATIC_STOP_OPTIONS[0];
+  }
+
+  if (/museum|indoor|rain|storm|heat|flood/.test(text)) {
+    return STATIC_STOP_OPTIONS[1];
+  }
+
+  if (/historical|history|heritage|palace|fort/.test(text)) {
+    return STATIC_STOP_OPTIONS[3];
+  }
+
+  if (/entertainment|shopping|mall/.test(text)) {
+    return STATIC_STOP_OPTIONS[5];
+  }
+
+  if (/cultural|culture/.test(text)) {
+    return STATIC_STOP_OPTIONS[3];
+  }
+
+  return null;
+}
+
+function createStop(
+  template: StopTemplate,
+  previousStop?: PlannerStop,
+  time = "10:00",
+): PlannerStop {
+  return {
+    ...(previousStop ?? {}),
+    ...template,
+    fixed: false,
+    time,
+  } as PlannerStop;
+}
+
+function getNextStopTime(stops: PlannerStop[]): string {
+  const flexibleStops = stops.filter((stop) => !stop.fixed);
+  const lastStop = flexibleStops[flexibleStops.length - 1];
+
+  if (!lastStop) return "10:00";
+
+  return shiftTime(lastStop.time, 90);
+}
+
+function hasChanged(
+  previous: PlannerItinerary,
+  next: PlannerItinerary,
+): boolean {
+  if (previous.length !== next.length) return true;
+
+  return previous.some((day, index) => {
+    const nextDay = next[index];
+
+    if (!nextDay || day.stops.length !== nextDay.stops.length) {
+      return true;
+    }
+
+    return day.stops.some((stop, stopIndex) => {
+      const nextStop = nextDay.stops[stopIndex];
+
+      return (
+        !nextStop ||
+        stop.title !== nextStop.title ||
+        stop.time !== nextStop.time ||
+        stop.area !== nextStop.area ||
+        stop.description !== nextStop.description
+      );
+    });
+  });
 }
 
 /**
  * Frontend-only demonstration replanning.
  *
- * It works on a copy of the existing itinerary and never sends
- * another request to the backend.
+ * Supports deterministic feedback rules.
+ * Does not call the backend or claim live route optimization.
+ * Fixed commitments are never removed or replaced.
  */
 function createStaticReplan(
   itinerary: PlannerItinerary,
   request: string,
 ): PlannerItinerary {
-  const text = request.toLowerCase();
+  const text = request.toLowerCase().trim();
 
-  const isWeather = /rain|storm|heat|weather|flood/.test(text);
-  const isClosure = /closed|closure|unavailable|cancel/.test(text);
-  const isDelay = /traffic|delay|late|slow/.test(text);
-  const wantsLater = /later|late start|start late|start at 10|start at 11/.test(
-    text,
-  );
-  const wantsNature = /nature|park|garden|outdoor|green/.test(text);
-  const wantsRemoval = /remove|delete|skip|drop/.test(text);
+  const requestedDay = getRequestedDay(text);
+  const requestedTime = parseRequestedTime(text);
 
-  const indoorAlternative = {
-    title: "Salar Jung Museum",
-    area: "Darulshifa, Hyderabad",
-    category: "Indoor alternative",
-    description:
-      "Suggested indoor alternative for this demonstration. Check opening hours and availability before visiting.",
-  };
+  const wantsRemove = /\b(remove|delete|skip|drop)\b/.test(text);
+  const wantsAdd = /\b(add|include|insert)\b/.test(text);
+  const wantsReplace =
+    /\b(replace|change|switch|instead|alternative|completely)\b/.test(text);
 
-  const natureAlternative = {
-    title: "KBR National Park",
-    area: "Jubilee Hills, Hyderabad",
-    category: "Nature",
-    description:
-      "Suggested nature stop for this demonstration. Check entry timings and local conditions before visiting.",
-  };
+  const isWeather = /\b(rain|storm|heat|weather|flood)\b/.test(text);
+  const isClosure = /\b(closed|closure|unavailable|cancel)\b/.test(text);
+  const isDelay = /\b(traffic|delay|late|slow)\b/.test(text);
+
+  const wantsLater =
+    /\b(later|late start|start late|start later)\b/.test(text);
+
+  const wantsEarlier =
+    /\b(earlier|start early|start earlier)\b/.test(text);
+
+  const wantsLessTravel =
+    /\b(less travel|reduce travel|less travelling|less traveling|nearby)\b/.test(
+      text,
+    );
+
+  const wantsCheaper =
+    /\b(cheaper|reduce cost|lower budget|less expensive)\b/.test(text);
+
+  const template = getStopTemplate(text);
 
   const nextItinerary = itinerary.map((day) => {
     let stops = [...day.stops];
 
-    // Find a stop explicitly mentioned in the user's request.
-    const mentionedIndex = stops.findIndex((stop) => {
-      const title = stop.title.toLowerCase();
-      const area = stop.area.toLowerCase();
+    if (requestedDay !== null && day.day !== requestedDay) {
+      return day;
+    }
 
-      return text.includes(title) || text.includes(area);
-    });
+    const mentionedIndex = findMentionedStop(stops, text);
 
-    // Never replace or remove a fixed commitment.
+    // Named fixed stops cannot be changed.
+    const namedStopIsFixed =
+      mentionedIndex >= 0 && stops[mentionedIndex].fixed;
+
     let targetIndex =
-      mentionedIndex >= 0 && !stops[mentionedIndex].fixed
+      mentionedIndex >= 0 && !namedStopIsFixed
         ? mentionedIndex
-        : -1;
+        : stops.findIndex((stop) => !stop.fixed);
 
-    // If no flexible stop was named, use the first flexible stop.
-    if (targetIndex === -1) {
-      targetIndex = stops.findIndex((stop) => !stop.fixed);
-    }
-
-    if (wantsRemoval && targetIndex !== -1) {
-      stops = stops.filter((_, index) => index !== targetIndex);
-      return { ...day, stops };
-    }
-
-    if ((isWeather || isClosure) && targetIndex !== -1) {
-      const target = stops[targetIndex];
-
-      const alternative =
-        isWeather ||
-        /outdoor|fort|park|garden|lake|zoo/.test(
-          `${target.title} ${target.category} ${target.description}`.toLowerCase(),
-        )
-          ? indoorAlternative
-          : indoorAlternative;
-
-      stops[targetIndex] = {
-        ...target,
-        ...alternative,
-        fixed: false,
-      };
+    /*
+     * 1. Remove a specifically named flexible stop.
+     * If no stop was named, remove the first flexible stop.
+     */
+    if (wantsRemove) {
+      if (mentionedIndex >= 0) {
+        if (!namedStopIsFixed) {
+          stops = stops.filter((_, index) => index !== mentionedIndex);
+        }
+      } else if (targetIndex >= 0) {
+        stops = stops.filter((_, index) => index !== targetIndex);
+      }
 
       return { ...day, stops };
     }
 
-    if (wantsNature && targetIndex !== -1) {
-      const target = stops[targetIndex];
+    /*
+     * 2. Add a new stop.
+     * If a day is specified, add to that day.
+     * Otherwise add to the first day with available itinerary content.
+     */
+    if (wantsAdd && template) {
+      const nextTime = getNextStopTime(stops);
 
-      stops[targetIndex] = {
-        ...target,
-        ...natureAlternative,
-        fixed: false,
-      };
+      stops = [
+        ...stops,
+        createStop(template, stops[stops.length - 1], nextTime),
+      ];
 
       return { ...day, stops };
     }
 
-    // Delay or "start later" shifts flexible activities only.
-    if (wantsLater || isDelay) {
-      const shiftBy = wantsLater ? 60 : 30;
+    /*
+     * 3. Replace an existing flexible stop.
+     * Examples:
+     * - Replace outdoor activities with indoor places.
+     * - Change Day 2 to nature places.
+     * - Replace a named stop with a museum.
+     */
+    if (
+      (wantsReplace || isWeather || isClosure) &&
+      template &&
+      targetIndex >= 0
+    ) {
+      if (!stops[targetIndex].fixed) {
+        stops[targetIndex] = createStop(
+          template,
+          stops[targetIndex],
+          stops[targetIndex].time,
+        );
+      }
+
+      return { ...day, stops };
+    }
+
+    /*
+     * 4. Replace a flexible stop with a default alternative
+     * when the user requests a complete day change but does
+     * not mention a category.
+     */
+    if (
+      wantsReplace &&
+      /\bcompletely|entire day|whole day\b/.test(text) &&
+      targetIndex >= 0
+    ) {
+      stops[targetIndex] = createStop(
+        STATIC_STOP_OPTIONS[1],
+        stops[targetIndex],
+        stops[targetIndex].time,
+      );
+
+      return { ...day, stops };
+    }
+
+    /*
+     * 5. Change the starting time.
+     * Shift all flexible stops by the difference between
+     * the first flexible stop and the requested time.
+     */
+    if (requestedTime) {
+      const firstFlexible = stops.find((stop) => !stop.fixed);
+
+      if (firstFlexible) {
+        const [oldHours, oldMinutes] = firstFlexible.time
+          .split(":")
+          .map(Number);
+
+        const [newHours, newMinutes] = requestedTime
+          .split(":")
+          .map(Number);
+
+        const difference =
+          newHours * 60 + newMinutes - (oldHours * 60 + oldMinutes);
+
+        stops = stops.map((stop) =>
+          stop.fixed
+            ? stop
+            : {
+                ...stop,
+                time: shiftTime(stop.time, difference),
+              },
+        );
+      }
+
+      return { ...day, stops };
+    }
+
+    /*
+     * 6. Relative time adjustments.
+     */
+    if (wantsLater || wantsEarlier || isDelay) {
+      const shiftBy = wantsEarlier ? -30 : wantsLater ? 60 : 30;
 
       stops = stops.map((stop) =>
         stop.fixed
@@ -197,9 +453,11 @@ function createStaticReplan(
       return { ...day, stops };
     }
 
-    // If the user asks to reduce travel, keep the first flexible
-    // activity and remove later flexible activities on that day.
-    if (/less travel|reduce travel|less travelling|nearby/.test(text)) {
+    /*
+     * 7. Reduce the number of flexible stops.
+     * Fixed commitments remain untouched.
+     */
+    if (wantsLessTravel) {
       let keptFlexibleStop = false;
 
       stops = stops.filter((stop) => {
@@ -216,10 +474,65 @@ function createStaticReplan(
       return { ...day, stops };
     }
 
+    /*
+     * 8. A cheaper request cannot be accurately calculated
+     * without price data. Do not invent costs.
+     */
+    if (wantsCheaper) {
+      return day;
+    }
+
     return { ...day, stops };
   });
 
+  /*
+   * If no day was specified and the request is an add request,
+   * add the stop to the first day only rather than every day.
+   */
+  if (wantsAdd && template && requestedDay === null) {
+    const firstDayIndex = itinerary.findIndex((day) => day.stops.length >= 0);
+
+    return nextItinerary.map((day, index) =>
+      index === firstDayIndex ? day : itinerary[index],
+    );
+  }
+
+  /*
+   * For requests without a day number, apply a named-stop
+   * operation only to the day containing that named stop.
+   */
+  if (
+    requestedDay === null &&
+    mentionedStopExists(itinerary, text) &&
+    (wantsRemove || wantsReplace || isWeather || isClosure)
+  ) {
+    const matchingDay = itinerary.find((day) =>
+      day.stops.some((stop) =>
+        text.includes(stop.title.toLowerCase()),
+      ),
+    );
+
+    if (matchingDay) {
+      return nextItinerary.map((day) =>
+        day.day === matchingDay.day
+          ? day
+          : itinerary.find((original) => original.day === day.day) ?? day,
+      );
+    }
+  }
+
   return nextItinerary;
+}
+
+function mentionedStopExists(
+  itinerary: PlannerItinerary,
+  request: string,
+): boolean {
+  return itinerary.some((day) =>
+    day.stops.some((stop) =>
+      request.includes(stop.title.toLowerCase()),
+    ),
+  );
 }
 
 function PlannerPage() {
@@ -281,7 +594,7 @@ function PlannerPage() {
     setIsSubmitting(true);
 
     try {
-      // Existing backend request is intentionally unchanged.
+      // Existing backend request remains unchanged.
       const result = await submitTripPlanningRequest({
         mandatory: {
           startDate: draft.startDate,
@@ -334,12 +647,32 @@ function PlannerPage() {
    * Does not call the backend or change the original API contract.
    */
   const applyStaticPlanChange = (request: string) => {
-    if (!submission?.itinerary) return;
+    if (!submission?.itinerary || !request.trim()) return;
 
+    const previousItinerary = submission.itinerary;
     const updatedItinerary = createStaticReplan(
-      submission.itinerary,
+      previousItinerary,
       request,
     );
+
+    if (!hasChanged(previousItinerary, updatedItinerary)) {
+      const fixedStopMentioned = previousItinerary.some((day) =>
+        day.stops.some(
+          (stop) =>
+            stop.fixed &&
+            request.toLowerCase().includes(stop.title.toLowerCase()),
+        ),
+      );
+
+      setAppliedMessage(
+        fixedStopMentioned
+          ? "That place is a fixed commitment, so it was protected and not changed."
+          : "No itinerary change was made. Try specifying a place, day, activity type, or time. Cost and distance optimization require real pricing and route data.",
+      );
+
+      setRecovery(null);
+      return;
+    }
 
     setSubmission((current) => {
       if (!current?.itinerary) return current;
@@ -351,7 +684,7 @@ function PlannerPage() {
     });
 
     setAppliedMessage(
-      "Your itinerary has been updated using the frontend demonstration rules. Fixed commitments were protected.",
+      "Your displayed itinerary has been updated using frontend demonstration rules. Fixed commitments were protected. Verify venue availability, timings, costs, and travel distances before travelling.",
     );
 
     setRecovery(null);
@@ -1054,7 +1387,7 @@ function PlannerPage() {
                 </div>
               )}
 
-              {/* IMPORTANT: Show itinerary for either sample OR backend response. */}
+              {/* ITINERARY RESULTS */}
               {submission?.itinerary && (
                 <section
                   aria-label="Itinerary results"
@@ -1293,7 +1626,7 @@ function PlannerPage() {
                         setAppliedMessage("");
                       }}
                       rows={3}
-                      placeholder="Examples: Start later, add nature places, remove a stop, reduce travel, or change Day 2..."
+                      placeholder="Examples: Start at 10 AM, add a nature park, remove Charminar, replace outdoor places with museums, or change Day 2 completely..."
                       className="mt-3 w-full rounded-xl border border-input bg-card px-3 py-3 text-sm text-foreground outline-hidden placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring"
                     />
 
@@ -1308,9 +1641,10 @@ function PlannerPage() {
                     </Button>
 
                     <p className="mt-2 text-xs leading-5 text-muted-foreground">
-                      Example supported changes: start later, remove a stop,
-                      add nature places, reduce travel, or request an indoor
-                      alternative.
+                      Supported demonstration changes: add or remove places,
+                      change a day, switch activity types, adjust start times,
+                      and simplify the number of stops. Real price and distance
+                      optimization require live data.
                     </p>
                   </section>
 
@@ -1376,9 +1710,7 @@ function PlannerPage() {
                         <Button
                           type="button"
                           className="mt-4 rounded-full"
-                          onClick={() =>
-                            applyStaticPlanChange(disruption)
-                          }
+                          onClick={() => applyStaticPlanChange(disruption)}
                         >
                           Apply recovery and update itinerary
                           <ArrowRight aria-hidden="true" className="size-4" />
